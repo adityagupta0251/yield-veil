@@ -1,8 +1,9 @@
 use anchor_lang::prelude::*;
+use arcium_anchor::HasSize;
 
 #[account]
 #[derive(InitSpace)]
-pub struct Orderbook{
+pub struct Orderbook {
     pub admin: Pubkey,
     pub arcium_artifact_id: [u8; 32],
     pub arcium_verification_key: [u8; 32],
@@ -14,8 +15,6 @@ pub struct Orderbook{
     pub total_matches: u64,
     pub created_at: i64,
     pub token_mint: Pubkey,
-
-
 }
 
 #[derive(AnchorSerialize, AnchorDeserialize, Clone, Copy , PartialEq, Eq, Debug, InitSpace)]
@@ -27,7 +26,6 @@ pub enum OrderStatus {
     Processing = 2,
     Filled = 3,
     Cancelled = 4,
-
 }
 
 impl Default for OrderStatus {
@@ -35,7 +33,6 @@ impl Default for OrderStatus {
         Self::Pending
     }
 }
-
 
 #[account]
 #[derive(InitSpace)]
@@ -51,7 +48,6 @@ pub struct Order {
     pub updated_at: i64,
 }
 
-
 #[derive(AnchorSerialize, AnchorDeserialize, Clone, Copy, PartialEq, Eq, Debug, InitSpace)]
 #[repr(u8)]
 #[borsh(use_discriminant = true)]
@@ -62,7 +58,7 @@ pub enum Protocol {
     DarkPool = 3,
 }
 
-impl Default for Protocol{
+impl Default for Protocol {
     fn default() -> Self {
         Protocol::Raydium
     }
@@ -71,25 +67,15 @@ impl Default for Protocol{
 #[account]
 #[derive(InitSpace)]
 pub struct YieldPosition {
-
     pub owner: Pubkey,
-
     pub position_id: u64,
-
     pub escrowed_tokens: u64,
-
     pub protocol: Protocol,
-
     pub position_ciphertext: [u8; 96],
-
     pub encryption_pubkey: [u8; 32],
-
     pub nonce: u128,
-
     pub accrued_yield: u64,
-
     pub last_compounded_at: i64,
-
     pub auto_compound: bool,
     pub created_at: i64,
     pub updated_at: i64,
@@ -113,12 +99,17 @@ pub struct SettlementBundleHeader {
     pub amount_b_to_a: u64,
 }
 
-// MXE computatioon logic
 #[derive(AnchorSerialize, AnchorDeserialize, Clone, Debug)]
 pub struct MatchOrdersOutput {
     pub matched: bool,
     pub execution_price: u64,
     pub execution_size: u64,
+}
+
+impl HasSize for MatchOrdersOutput {
+    fn size() -> usize {
+        1 + 8 + 8
+    }
 }
 
 #[derive(AnchorSerialize, AnchorDeserialize, Clone, Debug)]
@@ -129,21 +120,17 @@ pub struct RouteYieldOutput {
     pub yield_rate_bps: u64,
 }
 
+impl HasSize for RouteYieldOutput {
+    fn size() -> usize {
+        1 + 8 + 1 + 8
+    }
+}
 
-
-
-/// Ciphertext fields sent alongside a 'match-order-pair' Instruction Soo.
-/// Key Notes also availibe in comments
 #[derive(AnchorSerialize, AnchorDeserialize, Clone)]
 pub struct OrderEncryptedData {
-    /// Encrypted `bool` — true = buy, false = sell.
     pub is_buy_enc:  [u8; 32],
-    /// Encrypted `u64` price in lamports-per-token.
     pub price_enc:   [u8; 32],
-    /// Encrypted `u64` token amount.
     pub size_enc:    [u8; 32],
-    /// Encrypted `[u8; 32]` owner pubkey.
     pub owner_enc:   [u8; 32],
-    /// Plaintext nonce (authenticated but not secret).
     pub nonce:       u128,
 }

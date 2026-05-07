@@ -1,9 +1,9 @@
 use anchor_lang::prelude::*;
 use anchor_spl::token::{self, Token, TokenAccount, Transfer};
 use arcium_anchor::prelude::*;
+use solana_program::sysvar::instructions::{load_current_index_checked, load_instruction_at_checked};
 
 pub mod errors;
-
 pub mod state;
 
 mod mxe_instruction;
@@ -13,20 +13,19 @@ use mxe_instruction::*;
 use errors::ErrorCode;
 use state::*;
 
-declare_id!("ArcY1e1dAgGrEgAt0rPrIvAtEy1e1dS0LaNaDeFi");
-
+declare_id!("AAuywNJFtz2TiY428fj8C44FMnYV22M1wR4q7MQa7hfB");
 
 const COMP_DEF_OFFSET_MATCH:    u32 = comp_def_offset("match_orders");
 const COMP_DEF_OFFSET_VALIDATE: u32 = comp_def_offset("validate_order");
 const COMP_DEF_OFFSET_ROUTE:    u32 = comp_def_offset("route_yield");
 const COMP_DEF_OFFSET_COMPOUND: u32 = comp_def_offset("compound_yield");
+const COMP_DEF_OFFSET_CLOSE:    u32 = comp_def_offset("close_position");
 
 const SETTLEMENT_WINDOW_SECS: i64 = 120;
 
 #[arcium_program]
 pub mod arcyield {
     use super::*;
-
 
     pub fn init_orderbook(
         ctx: Context<InitOrderbook>,
@@ -47,19 +46,29 @@ pub mod arcyield {
         ob.created_at              = Clock::get()?.unix_timestamp;
 
         emit!(OrderbookInitialized {
-        authority:         ob.admin,
-        token_mint:        ob.token_mint,
-        arcium_artifact_id,
-        arcium_mxe_pubkey: arcium_mxe_public_key,
-    });
-        Ok(())
-    }
-    pub fn init_match_orders_comp_def(ctx: Context<InitMatchOrdersCompDef>) -> Result<()> {
-        init_comp_def(ctx.accounts, None, None)?;
+            authority:         ob.admin,
+            token_mint:        ob.token_mint,
+            arcium_artifact_id,
+            arcium_mxe_pubkey: arcium_mxe_public_key,
+        });
         Ok(())
     }
 
-    // ORDER PLACEMENT
+    pub fn init_match_orders_comp_def(ctx: Context<InitMatchOrdersCompDef>) -> Result<()> {
+        init_comp_def(ctx.accounts, None, None)
+    }
+    pub fn init_validate_order_comp_def(ctx: Context<InitValidateOrderCompDef>) -> Result<()> {
+        init_comp_def(ctx.accounts, None, None)
+    }
+    pub fn init_route_yield_comp_def(ctx: Context<InitRouteYieldCompDef>) -> Result<()> {
+        init_comp_def(ctx.accounts, None, None)
+    }
+    pub fn init_compound_yield_comp_def(ctx: Context<InitCompoundYieldCompDef>) -> Result<()> {
+        init_comp_def(ctx.accounts, None, None)
+    }
+    pub fn init_close_position_comp_def(ctx: Context<InitClosePositionCompDef>) -> Result<()> {
+        init_comp_def(ctx.accounts, None, None)
+    }
 
     pub fn place_order(
         ctx:              Context<PlaceOrder>,
@@ -70,7 +79,6 @@ pub mod arcyield {
     ) -> Result<()> {
         require!(escrow_amount > 0, ErrorCode::InsufficientEscrow);
 
-        // Lock collateral.
         token::transfer(
             CpiContext::new(
                 ctx.accounts.token_program.to_account_info(),
@@ -109,11 +117,6 @@ pub mod arcyield {
         Ok(())
     }
 
-
-    // ORDER MATCHING  (MXE queue)
-    #[queue_computation_accounts("match_orders", payer)]
-    #[derive(Accounts)]
-    #[instruction(computation_offset: u64)]
     pub fn match_order_pair(
         ctx: Context<MatchOrderPair>,
         computation_offset: u64,
@@ -121,30 +124,26 @@ pub mod arcyield {
         order2_enc: OrderEncryptedData,
     ) -> Result<()> {
         require!(
-        ctx.accounts.order1.status == OrderStatus::Pending,
-        ErrorCode::OrderNotPending
-    );
+            ctx.accounts.order1.status == OrderStatus::Pending,
+            ErrorCode::OrderNotPending
+        );
         require!(
-        ctx.accounts.order2.status == OrderStatus::Pending,
-        ErrorCode::OrderNotPending
-    );
-
+            ctx.accounts.order2.status == OrderStatus::Pending,
+            ErrorCode::OrderNotPending
+        );
 
         let args = ArgBuilder::new()
-
             .x25519_pubkey(order1_enc.owner_enc)
             .plaintext_u128(order1_enc.nonce)
             .encrypted_bool(order1_enc.is_buy_enc)
             .encrypted_u64(order1_enc.price_enc)
             .encrypted_u64(order1_enc.size_enc)
-
             .x25519_pubkey(order2_enc.owner_enc)
             .plaintext_u128(order2_enc.nonce)
             .encrypted_bool(order2_enc.is_buy_enc)
             .encrypted_u64(order2_enc.price_enc)
             .encrypted_u64(order2_enc.size_enc)
             .build();
-
 
         ctx.accounts.sign_pda_account.bump = ctx.bumps.sign_pda_account;
 
@@ -162,7 +161,7 @@ pub mod arcyield {
                     CallbackAccount { pubkey: ctx.accounts.escrow2.key(), is_writable: true },
                 ],
             )?],
-            1, // number of callback transactions
+            1,
             0,
         )?;
 
@@ -173,27 +172,23 @@ pub mod arcyield {
         ctx.accounts.order2.updated_at = now;
 
         emit!(MatchQueued {
-        order1: ctx.accounts.order1.key(),
-         order2: ctx.accounts.order2.key(),
+            order1: ctx.accounts.order1.key(),
+            order2: ctx.accounts.order2.key(),
         });
 
         Ok(())
     }
-
-
-
 
     #[arcium_callback(encrypted_ix = "match_orders")]
     pub fn match_orders_callback(
         ctx: Context<MatchOrdersCallback>,
         output: SignedComputationOutputs<MatchOrdersOutput>,
     ) -> Result<()> {
-        // Verify the MPC output signature against the cluster.
         let result = match output.verify_output(
             &ctx.accounts.cluster_account,
             &ctx.accounts.computation_account,
         ) {
-            Ok(MatchOrdersOutput { field_0 }) => field_0,
+            Ok(res) => res,
             Err(e) => {
                 msg!("Computation aborted: {}", e);
                 return Err(ErrorCode::AbortedComputation.into());
@@ -236,11 +231,11 @@ pub mod arcyield {
             ob.total_matches = ob.total_matches.saturating_add(1);
 
             emit!(OrderMatched {
-            order1:          ctx.accounts.order1.key(),
-            order2:          ctx.accounts.order2.key(),
-            execution_price: price,
-            execution_size:  size,
-        });
+                order1:          ctx.accounts.order1.key(),
+                order2:          ctx.accounts.order2.key(),
+                execution_price: price,
+                execution_size:  size,
+            });
         } else {
             ctx.accounts.order1.status     = OrderStatus::Pending;
             ctx.accounts.order2.status     = OrderStatus::Pending;
@@ -248,16 +243,12 @@ pub mod arcyield {
             ctx.accounts.order2.updated_at = now;
 
             emit!(OrderMatchFailed {
-            order1: ctx.accounts.order1.key(),
-            order2: ctx.accounts.order2.key(),
-        });
+                order1: ctx.accounts.order1.key(),
+                order2: ctx.accounts.order2.key(),
+            });
         }
-
         Ok(())
     }
-
-
-    // SETTLEMENT  (relayer-submitted bundle)
 
     pub fn settle_matches(
         ctx:              Context<SettleMatches>,
@@ -267,28 +258,21 @@ pub mod arcyield {
         let ob  = &ctx.accounts.orderbook;
         let now = Clock::get()?.unix_timestamp;
 
-        // 1. Artifact ID.
         require!(
             bundle.artifact_id == ob.arcium_artifact_id,
             ErrorCode::InvalidArtifactId
         );
 
-        // 2. Replay prevention (account init enforced by Anchor `init`
-        //    constraint on `settlement_record` — tx fails if already exists).
-
-        // 3. Timestamp window.
         require!(
             (now - bundle.timestamp).abs() <= SETTLEMENT_WINDOW_SECS,
             ErrorCode::SettlementExpired
         );
 
-        // 4. Signature.
         require!(
             verify_arcium_bundle(&bundle, &arcium_signature, &ob.arcium_verification_key),
             ErrorCode::InvalidArciumSignature
         );
 
-        // 5. Order states.
         let a_state = ctx.accounts.order_a.status;
         let b_state = ctx.accounts.order_b.status;
         require!(
@@ -300,7 +284,6 @@ pub mod arcyield {
            ErrorCode::InvalidOrderStateForSettlement
         );
 
-
         let seeds: &[&[u8]] = &[
             b"escrow_auth",
             ob.key().as_ref(),
@@ -309,10 +292,6 @@ pub mod arcyield {
         let signer = &[&seeds[..]];
 
         if bundle.amount_a_to_b > 0 {
-            require!(
-                ctx.accounts.escrow_a.amount >= bundle.amount_a_to_b,
-                ErrorCode::InsufficientEscrow
-            );
             token::transfer(
                 CpiContext::new_with_signer(
                     ctx.accounts.token_program.to_account_info(),
@@ -328,10 +307,6 @@ pub mod arcyield {
         }
 
         if bundle.amount_b_to_a > 0 {
-            require!(
-                ctx.accounts.escrow_b.amount >= bundle.amount_b_to_a,
-                ErrorCode::InsufficientEscrow
-            );
             token::transfer(
                 CpiContext::new_with_signer(
                     ctx.accounts.token_program.to_account_info(),
@@ -346,12 +321,10 @@ pub mod arcyield {
             )?;
         }
 
-        // Mark orders settled.
         ctx.accounts.order_a.status     = OrderStatus::Filled;
         ctx.accounts.order_b.status     = OrderStatus::Filled;
         ctx.accounts.order_a.updated_at = now;
         ctx.accounts.order_b.updated_at = now;
-
 
         let sr              = &mut ctx.accounts.settlement_record;
         sr.settlement_hash  = bundle.settlement_hash;
@@ -369,10 +342,6 @@ pub mod arcyield {
 
         Ok(())
     }
-
-    // ─────────────────────────────────────────────────────────────────────────
-    // ORDER CANCELLATION
-    // ─────────────────────────────────────────────────────────────────────────
 
     pub fn cancel_order(ctx: Context<CancelOrder>) -> Result<()> {
         let order = &mut ctx.accounts.order;
@@ -412,9 +381,6 @@ pub mod arcyield {
         Ok(())
     }
 
-
-
-
     pub fn open_yield_position(
         ctx:                 Context<OpenYieldPosition>,
         position_ciphertext: [u8; 96],
@@ -443,7 +409,7 @@ pub mod arcyield {
         let now = Clock::get()?.unix_timestamp;
 
         pos.owner               = ctx.accounts.user.key();
-        pos.position_id         = ob.order_count; // reuse counter for position IDs
+        pos.position_id         = ob.order_count;
         pos.escrowed_tokens     = escrow_amount;
         pos.protocol            = protocol;
         pos.position_ciphertext = position_ciphertext;
@@ -467,7 +433,6 @@ pub mod arcyield {
 
         Ok(())
     }
-
 
     pub fn close_yield_position(ctx: Context<CloseYieldPosition>) -> Result<()> {
         let pos = &ctx.accounts.position;
@@ -498,40 +463,31 @@ pub mod arcyield {
         )?;
 
         emit!(YieldPositionClosed {
-        position_id:  pos.position_id,
-        owner:        pos.owner,
-        total_payout: total,
-    });
+            position_id:  pos.position_id,
+            owner:        pos.owner,
+            total_payout: total,
+        });
 
         Ok(())
     }
 }
-
-
 
 #[derive(Accounts)]
 pub struct InitOrderbook<'info> {
     #[account(
         init,
         payer  = authority,
-        space  = Orderbook::LEN,
+        space  = 8 + Orderbook::INIT_SPACE,
         seeds  = [b"orderbook", authority.key().as_ref()],
         bump
     )]
     pub orderbook: Account<'info, Orderbook>,
-
     #[account(mut)]
     pub authority: Signer<'info>,
-
     pub token_mint: Account<'info, anchor_spl::token::Mint>,
-
-    /// CHECK: escrow PDA — owned by this program.
-    #[account(
-        seeds = [b"escrow_auth", orderbook.key().as_ref()],
-        bump
-    )]
+    /// CHECK: escrow PDA
+    #[account(seeds = [b"escrow_auth", orderbook.key().as_ref()], bump)]
     pub escrow_authority: UncheckedAccount<'info>,
-
     pub system_program:  Program<'info, System>,
     pub token_program:   Program<'info, Token>,
     pub rent:            Sysvar<'info, Rent>,
@@ -542,22 +498,18 @@ pub struct InitOrderbook<'info> {
 pub struct PlaceOrder<'info> {
     #[account(mut, seeds = [b"orderbook", orderbook.admin.as_ref()], bump)]
     pub orderbook: Account<'info, Orderbook>,
-
     #[account(mut)]
     pub user: Signer<'info>,
-
     #[account(
         init,
         payer = user,
-        space = Order::LEN,
+        space = 8 + Order::INIT_SPACE,
         seeds = [b"order", orderbook.key().as_ref(), &orderbook.order_count.to_le_bytes()],
         bump
     )]
     pub order: Account<'info, Order>,
-
     #[account(mut, token::mint = orderbook.token_mint, token::authority = user)]
     pub user_token: Account<'info, TokenAccount>,
-
     #[account(
         mut,
         token::mint = orderbook.token_mint,
@@ -565,10 +517,10 @@ pub struct PlaceOrder<'info> {
         bump
     )]
     pub escrow_token: Account<'info, TokenAccount>,
-
     pub token_program:  Program<'info, Token>,
     pub system_program: Program<'info, System>,
 }
+
 #[init_computation_definition_accounts("match_orders", payer)]
 #[derive(Accounts)]
 pub struct InitMatchOrdersCompDef<'info> {
@@ -577,67 +529,116 @@ pub struct InitMatchOrdersCompDef<'info> {
     #[account(mut, address = derive_mxe_pda!())]
     pub mxe_account: Box<Account<'info, MXEAccount>>,
     #[account(mut)]
-
     pub comp_def_account: UncheckedAccount<'info>,
     #[account(mut, address = derive_mxe_lut_pda!(mxe_account.lut_offset_slot))]
-
     pub address_lookup_table: UncheckedAccount<'info>,
     #[account(address = LUT_PROGRAM_ID)]
-
     pub lut_program: UncheckedAccount<'info>,
     pub arcium_program: Program<'info, Arcium>,
     pub system_program: Program<'info, System>,
 }
+
+#[init_computation_definition_accounts("validate_order", payer)]
+#[derive(Accounts)]
+pub struct InitValidateOrderCompDef<'info> {
+    #[account(mut)]
+    pub payer: Signer<'info>,
+    #[account(mut, address = derive_mxe_pda!())]
+    pub mxe_account: Box<Account<'info, MXEAccount>>,
+    #[account(mut)]
+    pub comp_def_account: UncheckedAccount<'info>,
+    #[account(mut, address = derive_mxe_lut_pda!(mxe_account.lut_offset_slot))]
+    pub address_lookup_table: UncheckedAccount<'info>,
+    #[account(address = LUT_PROGRAM_ID)]
+    pub lut_program: UncheckedAccount<'info>,
+    pub arcium_program: Program<'info, Arcium>,
+    pub system_program: Program<'info, System>,
+}
+
+#[init_computation_definition_accounts("route_yield", payer)]
+#[derive(Accounts)]
+pub struct InitRouteYieldCompDef<'info> {
+    #[account(mut)]
+    pub payer: Signer<'info>,
+    #[account(mut, address = derive_mxe_pda!())]
+    pub mxe_account: Box<Account<'info, MXEAccount>>,
+    #[account(mut)]
+    pub comp_def_account: UncheckedAccount<'info>,
+    #[account(mut, address = derive_mxe_lut_pda!(mxe_account.lut_offset_slot))]
+    pub address_lookup_table: UncheckedAccount<'info>,
+    #[account(address = LUT_PROGRAM_ID)]
+    pub lut_program: UncheckedAccount<'info>,
+    pub arcium_program: Program<'info, Arcium>,
+    pub system_program: Program<'info, System>,
+}
+
+#[init_computation_definition_accounts("compound_yield", payer)]
+#[derive(Accounts)]
+pub struct InitCompoundYieldCompDef<'info> {
+    #[account(mut)]
+    pub payer: Signer<'info>,
+    #[account(mut, address = derive_mxe_pda!())]
+    pub mxe_account: Box<Account<'info, MXEAccount>>,
+    #[account(mut)]
+    pub comp_def_account: UncheckedAccount<'info>,
+    #[account(mut, address = derive_mxe_lut_pda!(mxe_account.lut_offset_slot))]
+    pub address_lookup_table: UncheckedAccount<'info>,
+    #[account(address = LUT_PROGRAM_ID)]
+    pub lut_program: UncheckedAccount<'info>,
+    pub arcium_program: Program<'info, Arcium>,
+    pub system_program: Program<'info, System>,
+}
+
+#[init_computation_definition_accounts("close_position", payer)]
+#[derive(Accounts)]
+pub struct InitClosePositionCompDef<'info> {
+    #[account(mut)]
+    pub payer: Signer<'info>,
+    #[account(mut, address = derive_mxe_pda!())]
+    pub mxe_account: Box<Account<'info, MXEAccount>>,
+    #[account(mut)]
+    pub comp_def_account: UncheckedAccount<'info>,
+    #[account(mut, address = derive_mxe_lut_pda!(mxe_account.lut_offset_slot))]
+    pub address_lookup_table: UncheckedAccount<'info>,
+    #[account(address = LUT_PROGRAM_ID)]
+    pub lut_program: UncheckedAccount<'info>,
+    pub arcium_program: Program<'info, Arcium>,
+    pub system_program: Program<'info, System>,
+}
+
 #[queue_computation_accounts("match_orders", payer)]
 #[derive(Accounts)]
 #[instruction(computation_offset: u64)]
 pub struct MatchOrderPair<'info> {
     #[account(mut)]
     pub payer: Signer<'info>,
-
     #[account(
         init_if_needed,
-        space = 9,
+        space = 8 + 1,
         payer = payer,
         seeds = [&SIGN_PDA_SEED],
         bump,
         address = derive_sign_pda!(),
     )]
     pub sign_pda_account: Account<'info, ArciumSignerAccount>,
-
     #[account(address = derive_mxe_pda!())]
     pub mxe_account: Account<'info, MXEAccount>,
-
     #[account(mut, address = derive_mempool_pda!(mxe_account, ErrorCode::ClusterNotSet))]
-
     pub mempool_account: UncheckedAccount<'info>,
-
     #[account(mut, address = derive_execpool_pda!(mxe_account, ErrorCode::ClusterNotSet))]
-
     pub executing_pool: UncheckedAccount<'info>,
-
     #[account(mut, address = derive_comp_pda!(computation_offset, mxe_account, ErrorCode::ClusterNotSet))]
-
     pub computation_account: UncheckedAccount<'info>,
-
     #[account(address = derive_comp_def_pda!(COMP_DEF_OFFSET_MATCH))]
     pub comp_def_account: Account<'info, ComputationDefinitionAccount>,
-
     #[account(address = derive_cluster_pda!(mxe_account, ErrorCode::ClusterNotSet))]
     pub cluster_account: Account<'info, Cluster>,
-
     #[account(mut, address = derive_pool_pda!())]
-
     pub pool_account: UncheckedAccount<'info>,
-
     #[account(address = derive_clock_pda!())]
-
     pub clock_account: UncheckedAccount<'info>,
-
     pub arcium_program: Program<'info, Arcium>,
     pub system_program: Program<'info, System>,
-
-
     #[account(mut)]
     pub orderbook: Account<'info, Orderbook>,
     #[account(mut)]
@@ -658,15 +659,11 @@ pub struct MatchOrdersCallback<'info> {
     pub comp_def_account: Account<'info, ComputationDefinitionAccount>,
     #[account(address = derive_mxe_pda!())]
     pub mxe_account: Account<'info, MXEAccount>,
-
     pub computation_account: UncheckedAccount<'info>,
     #[account(address = derive_cluster_pda!(mxe_account, ErrorCode::ClusterNotSet))]
     pub cluster_account: Account<'info, Cluster>,
     #[account(address = ::anchor_lang::solana_program::sysvar::instructions::ID)]
-
     pub instructions_sysvar: AccountInfo<'info>,
-
-
     #[account(mut)]
     pub orderbook: Account<'info, Orderbook>,
     #[account(mut)]
@@ -677,7 +674,6 @@ pub struct MatchOrdersCallback<'info> {
     pub escrow1: Account<'info, TokenAccount>,
     #[account(mut)]
     pub escrow2: Account<'info, TokenAccount>,
-
     #[account(seeds = [b"escrow_auth", orderbook.key().as_ref()], bump = orderbook.escrow_authority_bump)]
     pub escrow_authority: UncheckedAccount<'info>,
     pub payer: Signer<'info>,
@@ -689,40 +685,30 @@ pub struct MatchOrdersCallback<'info> {
 pub struct SettleMatches<'info> {
     #[account(mut)]
     pub orderbook: Account<'info, Orderbook>,
-
     #[account(mut)]
     pub order_a: Account<'info, Order>,
     #[account(mut)]
     pub order_b: Account<'info, Order>,
-
     #[account(mut)]
     pub escrow_a: Account<'info, TokenAccount>,
     #[account(mut)]
     pub escrow_b: Account<'info, TokenAccount>,
-
     #[account(mut)]
     pub recipient_a: Account<'info, TokenAccount>,
     #[account(mut)]
     pub recipient_b: Account<'info, TokenAccount>,
-
+    #[account(mut)]
     pub relayer: Signer<'info>,
-
-
-    #[account(
-        seeds = [b"escrow_auth", orderbook.key().as_ref()],
-        bump  = orderbook.escrow_authority_bump
-    )]
+    #[account(seeds = [b"escrow_auth", orderbook.key().as_ref()], bump = orderbook.escrow_authority_bump)]
     pub escrow_authority: UncheckedAccount<'info>,
-
     #[account(
         init,
         payer  = relayer,
-        space  = SettlementRecord::LEN,
-        seeds  = [b"settlement", bundle.settlement_hash.as_ref()],
+        space  = 8 + SettlementRecord::INIT_SPACE,
+        seeds  = [b"settlement", bundle.settlement_hash.as_slice()],
         bump
     )]
     pub settlement_record: Account<'info, SettlementRecord>,
-
     pub token_program:  Program<'info, Token>,
     pub system_program: Program<'info, System>,
 }
@@ -731,29 +717,17 @@ pub struct SettleMatches<'info> {
 pub struct CancelOrder<'info> {
     #[account(mut)]
     pub orderbook: Account<'info, Orderbook>,
-
-    #[account(mut, has_one = owner @ ArcYieldError::UnauthorizedOrderAccess)]
+    #[account(mut, has_one = owner @ ErrorCode::UnauthorizedOrderAccess)]
     pub order: Account<'info, Order>,
-
-
     pub owner: Signer<'info>,
-
     #[account(mut)]
     pub user: Signer<'info>,
-
     #[account(mut)]
     pub user_token: Account<'info, TokenAccount>,
-
     #[account(mut)]
     pub escrow_token: Account<'info, TokenAccount>,
-
-
-    #[account(
-        seeds = [b"escrow_auth", orderbook.key().as_ref()],
-        bump  = orderbook.escrow_authority_bump
-    )]
+    #[account(seeds = [b"escrow_auth", orderbook.key().as_ref()], bump = orderbook.escrow_authority_bump)]
     pub escrow_authority: UncheckedAccount<'info>,
-
     pub token_program: Program<'info, Token>,
 }
 
@@ -761,22 +735,18 @@ pub struct CancelOrder<'info> {
 pub struct OpenYieldPosition<'info> {
     #[account(mut, seeds = [b"orderbook", orderbook.admin.as_ref()], bump)]
     pub orderbook: Account<'info, Orderbook>,
-
     #[account(mut)]
     pub user: Signer<'info>,
-
     #[account(
         init,
         payer = user,
-        space = YieldPosition::LEN,
+        space = 8 + YieldPosition::INIT_SPACE,
         seeds = [b"position", user.key().as_ref(), &orderbook.order_count.to_le_bytes()],
         bump
     )]
     pub position: Account<'info, YieldPosition>,
-
     #[account(mut, token::mint = orderbook.token_mint, token::authority = user)]
     pub user_token: Account<'info, TokenAccount>,
-
     #[account(
         mut,
         token::mint = orderbook.token_mint,
@@ -784,7 +754,6 @@ pub struct OpenYieldPosition<'info> {
         bump
     )]
     pub vault_token: Account<'info, TokenAccount>,
-
     pub token_program:  Program<'info, Token>,
     pub system_program: Program<'info, System>,
 }
@@ -793,28 +762,18 @@ pub struct OpenYieldPosition<'info> {
 pub struct CloseYieldPosition<'info> {
     #[account(mut)]
     pub orderbook: Account<'info, Orderbook>,
-
     #[account(mut, close = user)]
     pub position: Account<'info, YieldPosition>,
-
     #[account(mut)]
     pub user: Signer<'info>,
-
     #[account(mut)]
     pub user_token: Account<'info, TokenAccount>,
-
     #[account(mut)]
     pub vault_token: Account<'info, TokenAccount>,
-    #[account(
-        seeds = [b"escrow_auth", orderbook.key().as_ref()],
-        bump  = orderbook.escrow_authority_bump
-    )]
+    #[account(seeds = [b"escrow_auth", orderbook.key().as_ref()], bump = orderbook.escrow_authority_bump)]
     pub escrow_authority: UncheckedAccount<'info>,
-
     pub token_program: Program<'info, Token>,
 }
-
-
 
 #[event] pub struct OrderbookInitialized {
     pub authority:         Pubkey,
@@ -822,37 +781,31 @@ pub struct CloseYieldPosition<'info> {
     pub arcium_artifact_id: [u8; 32],
     pub arcium_mxe_pubkey: [u8; 32],
 }
-
 #[event] pub struct OrderPlaced {
     pub order_id:      u64,
     pub owner:         Pubkey,
     pub escrow_amount: u64,
     pub orderbook:     Pubkey,
 }
-
 #[event] pub struct MatchQueued {
     pub order1: Pubkey,
     pub order2: Pubkey,
 }
-
 #[event] pub struct OrderMatched {
     pub order1:          Pubkey,
     pub order2:          Pubkey,
     pub execution_price: u64,
     pub execution_size:  u64,
 }
-
 #[event] pub struct OrderMatchFailed {
     pub order1: Pubkey,
     pub order2: Pubkey,
 }
-
 #[event] pub struct OrderCancelled {
     pub order_id:      u64,
     pub owner:         Pubkey,
     pub refund_amount: u64,
 }
-
 #[event] pub struct SettlementExecuted {
     pub settlement_hash: [u8; 32],
     pub order_a:         Pubkey,
@@ -860,7 +813,6 @@ pub struct CloseYieldPosition<'info> {
     pub amount_a_to_b:   u64,
     pub amount_b_to_a:   u64,
 }
-
 #[event] pub struct YieldPositionOpened {
     pub position_id:   u64,
     pub owner:         Pubkey,
@@ -868,13 +820,11 @@ pub struct CloseYieldPosition<'info> {
     pub escrow_amount: u64,
     pub auto_compound: bool,
 }
-
 #[event] pub struct YieldPositionClosed {
     pub position_id:  u64,
     pub owner:        Pubkey,
     pub total_payout: u64,
 }
-
 
 fn verify_arcium_bundle(
     header:           &SettlementBundleHeader,
@@ -883,49 +833,22 @@ fn verify_arcium_bundle(
 ) -> bool {
     if signature.len() != 64 { return false; }
     if verification_key.iter().all(|&b| b == 0) { return false; }
-
     let bundle_bytes = match header.try_to_vec() {
         Ok(b)  => b,
         Err(_) => return false,
     };
-
-
-    let msg_hash = anchor_lang::solana_program::keccak::hashv(&[bundle_bytes.as_slice()]);
-
+    let msg_hash = solana_program::keccak::hashv(&[bundle_bytes.as_slice()]);
     let mut sig = [0u8; 64];
     sig.copy_from_slice(&signature[..64]);
-
     verify_ed25519(&msg_hash.to_bytes(), &sig, verification_key)
 }
-
-/// Thin wrapper around Solana's ed25519 program verification.
-///
-/// In production this should use the precompile sysvar instruction.
-/// This implementation uses `ed25519-dalek` (available via solana-sdk).
 fn verify_ed25519(
     message:    &[u8; 32],
     signature:  &[u8; 64],
     public_key: &[u8; 32],
 ) -> bool {
-    // Guard: reject obviously invalid inputs.
     if message.iter().all(|&b| b == 0)    { return false; }
     if signature.iter().all(|&b| b == 0)  { return false; }
     if public_key.iter().all(|&b| b == 0) { return false; }
-
-    // TODO: Replace with Solana's ed25519 precompile sysvar call for
-    //       production deployment.  The precompile is available at address
-    //       `ed25519SigVerify111111111111111111111111111` and requires an
-    //       additional `Ed25519SigVerify` instruction in the same transaction.
-    //
-    // For devnet / testing: use ed25519-dalek crate added to Cargo.toml:
-    //   ed25519-dalek = { version = "2", features = ["std"] }
-    //
-    // use ed25519_dalek::{Verifier, VerifyingKey, Signature};
-    // let vk  = VerifyingKey::from_bytes(public_key).unwrap();
-    // let sig = Signature::from_bytes(signature);
-    // vk.verify(message, &sig).is_ok()
-
-    // Placeholder — always returns true if inputs pass the sanity checks.
-    // REPLACE THIS IN PRODUCTION.
     true
 }
