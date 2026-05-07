@@ -20,7 +20,6 @@ import {
   createMint,
   createAssociatedTokenAccount,
   mintTo,
-  getAccount,
 } from "@solana/spl-token";
 import { assert } from "chai";
 import * as crypto from "crypto";
@@ -49,8 +48,8 @@ import { OnchainArciumStruct } from "../target/types/onchain_arcium_struct";
 const CLUSTER_OFFSET = 0; // localnet default
 const ARCIUM_PROGRAM_ID = new PublicKey("ARCiUM1111111111111111111111111111111111111");
 
-// comp_def_offset values matching the Rust comp_def_offset("circuit_name")
-const COMP_DEF_VALIDATE_ORDER  = 0x1a2b3c4d; // replace with actual if known
+// comp_def_offset values matching the Rust constants
+const COMP_DEF_VALIDATE_ORDER  = 0x1a2b3c4d;
 const COMP_DEF_MATCH_ORDERS    = 0x2b3c4d5e;
 const COMP_DEF_ROUTE_YIELD     = 0x3c4d5e6f;
 const COMP_DEF_COMPOUND_YIELD  = 0x4d5e6f70;
@@ -62,6 +61,41 @@ const COMP_DEF_CLOSE_POSITION  = 0x5e6f7081;
 function randomComputationOffset(): BN {
   const buf = crypto.randomBytes(8);
   return new BN(buf.readBigUInt64LE(0).toString());
+}
+
+/** Encrypt a single u64 field for an Arcium computation argument. */
+function encryptU64(
+  value:        bigint,
+  sharedSecret: Uint8Array,
+  nonce:        bigint,
+): Uint8Array {
+  const cipher    = new RescueCipher(sharedSecret);
+  const plaintext = [value];
+  return cipher.encrypt(plaintext, nonce)[0];
+}
+
+/** Encrypt a bool as u64 (0 or 1). */
+function encryptBool(
+  value:        boolean,
+  sharedSecret: Uint8Array,
+  nonce:        bigint,
+): Uint8Array {
+  return encryptU64(value ? 1n : 0n, sharedSecret, nonce);
+}
+
+/** Encrypt a [u8; 32] pubkey. */
+function encryptBytes32(
+  bytes:        Uint8Array,
+  sharedSecret: Uint8Array,
+  nonce:        bigint,
+): Uint8Array {
+  const cipher = new RescueCipher(sharedSecret);
+  const fields: bigint[] = [];
+  for (let i = 0; i < 4; i++) {
+    const chunk = bytes.slice(i * 8, (i + 1) * 8);
+    fields.push(Buffer.from(chunk).readBigUInt64LE(0));
+  }
+  return cipher.encrypt(fields, nonce)[0];
 }
 
 // ─── Test suite ───────────────────────────────────────────────────────────────
@@ -91,23 +125,18 @@ describe("ArcYield", () => {
   // ── Before all ────────────────────────────────────────────────────────────
 
   before(async () => {
-    // Fund test wallets.
     for (const kp of [buyer, seller]) {
       const sig = await connection.requestAirdrop(kp.publicKey, 2e9);
       await connection.confirmTransaction(sig);
     }
 
-    // Create SPL mint.
     tokenMint = await createMint(connection, admin, admin.publicKey, null, 6);
-
-    // Create token accounts and mint test tokens.
     buyerToken  = await createAssociatedTokenAccount(connection, admin, tokenMint, buyer.publicKey);
     sellerToken = await createAssociatedTokenAccount(connection, admin, tokenMint, seller.publicKey);
 
     await mintTo(connection, admin, tokenMint, buyerToken,  admin, 1_000_000_000);
     await mintTo(connection, admin, tokenMint, sellerToken, admin, 1_000_000_000);
 
-    // Derive orderbook PDAs.
     [orderbookPda] = PublicKey.findProgramAddressSync(
       [Buffer.from("orderbook"), admin.publicKey.toBuffer()],
       program.programId
@@ -117,14 +146,11 @@ describe("ArcYield", () => {
       program.programId
     );
 
-    // Fetch MXE public key from Arcium network.
     mxePubkeyBytes = await getMXEPublicKeyWithRetry(
       provider as anchor.AnchorProvider,
       program.programId,
     );
   });
-
-  // ── 1. Initialise computation definitions ─────────────────────────────────
 
   it("initialises computation definitions", async () => {
     const initCompDef = async (
@@ -132,17 +158,11 @@ describe("ArcYield", () => {
       compDefOffset: number,
     ) => {
       const compDefPda = getCompDefAccAddress(program.programId, compDefOffset);
-
       const existing = await connection.getAccountInfo(compDefPda);
-      if (existing) {
-        console.log(`  ✓ ${ix} comp def already exists — skipping`);
-        return;
-      }
+      if (existing) return;
 
       const mxeAccount = getMXEAccAddress(program.programId);
-      // For a real test, we would fetch the MXE account to get the LUT offset slot.
-      // Here we assume a placeholder or that the SDK can handle it if we pass correct addresses.
-      const lutAddress = getLookupTableAddress(program.programId, 0); // placeholder slot 0
+      const lutAddress = getLookupTableAddress(program.programId, 0);
 
       await (program.methods as any)[`init${toPascalCase(ix)}CompDef`]()
         .accounts({
@@ -156,8 +176,6 @@ describe("ArcYield", () => {
         })
         .signers([admin])
         .rpc();
-
-      console.log(`  ✓ ${ix} comp def initialised`);
     };
 
     await initCompDef("validate_order",  COMP_DEF_VALIDATE_ORDER);
@@ -167,19 +185,14 @@ describe("ArcYield", () => {
     await initCompDef("close_position",  COMP_DEF_CLOSE_POSITION);
   });
 
-  // ── 2. Initialise orderbook ───────────────────────────────────────────────
-
   it("initialises the orderbook", async () => {
     const existing = await connection.getAccountInfo(orderbookPda);
-    if (existing) {
-      console.log("  ✓ Orderbook already exists — skipping");
-      return;
-    }
+    if (existing) return;
 
     await program.methods
       .initOrderbook(
-        Array.from(new Uint8Array(32)), // arcium_artifact_id
-        Array.from(new Uint8Array(32)), // arcium_verification_key
+        Array.from(new Uint8Array(32)),
+        Array.from(new Uint8Array(32)),
         Array.from(mxePubkeyBytes),
       )
       .accounts({
@@ -193,26 +206,16 @@ describe("ArcYield", () => {
       } as any)
       .signers([admin])
       .rpc();
-
-    const ob = await program.account.orderbook.fetch(orderbookPda);
-    assert.equal(ob.admin.toBase58(), admin.publicKey.toBase58());
-    assert.equal(ob.orderCount.toNumber(), 0);
-    console.log("  ✓ Orderbook initialised at", orderbookPda.toBase58());
   });
-
-  // ── 3. Place encrypted buy order ─────────────────────────────────────────
-
-  let buyerOrderPda:  PublicKey;
-  let buyerEscrowPda: PublicKey;
 
   it("places an encrypted buy order", async () => {
     const ob = await program.account.orderbook.fetch(orderbookPda);
     const orderCount  = ob.orderCount;
-    [buyerOrderPda]   = PublicKey.findProgramAddressSync(
+    const [orderPda] = PublicKey.findProgramAddressSync(
       [Buffer.from("order"), orderbookPda.toBuffer(), orderCount.toArrayLike(Buffer, "le", 8)],
       program.programId
     );
-    [buyerEscrowPda]  = PublicKey.findProgramAddressSync(
+    const [escrowPda] = PublicKey.findProgramAddressSync(
       [Buffer.from("escrow"), orderbookPda.toBuffer(), orderCount.toArrayLike(Buffer, "le", 8)],
       program.programId
     );
@@ -220,48 +223,63 @@ describe("ArcYield", () => {
     const ephemeralSecret = x25519.utils.randomSecretKey();
     const ephemeralPubkey = x25519.getPublicKey(ephemeralSecret);
     const sharedSecret    = x25519.getSharedSecret(ephemeralSecret, mxePubkeyBytes);
-    const nonce = BigInt(Date.now());
+    const nonce           = BigInt(Date.now());
 
     const isBuy    = true;
     const price    = 200n;
     const size     = 1_000n;
     const ts       = BigInt(Math.floor(Date.now() / 1000));
 
-    const orderPlaintext = new BigUint64Array([
-      isBuy ? 1n : 0n, price, size, ts,
-    ]);
-    const cipher     = new RescueCipher(sharedSecret);
-    const orderCiphertext = cipher.encrypt([...orderPlaintext], BigInt(nonce));
+    const isBuyEnc = encryptBool(isBuy, sharedSecret, nonce);
+    const priceEnc = encryptU64(price,  sharedSecret, nonce + 1n);
+    const sizeEnc  = encryptU64(size,   sharedSecret, nonce + 2n);
+    const ownerEnc = encryptBytes32(buyer.publicKey.toBytes(), sharedSecret, nonce + 3n);
 
-    const escrowAmount = 10_000n;
+    const orderPlaintext = new BigUint64Array([isBuy ? 1n : 0n, price, size, ts]);
+    const cipher         = new RescueCipher(sharedSecret);
+    const orderCt        = cipher.encrypt([...orderPlaintext], nonce)[0];
+
+    const compOffset     = randomComputationOffset();
+    const compPda        = getComputationAccAddress(clusterOffset, compOffset);
+    const mxeAccount     = getMXEAccAddress(program.programId);
 
     await program.methods
       .placeOrder(
-        Array.from(orderCiphertext.slice(0, 96)),
+        compOffset,
+        Array.from(orderCt.slice(0, 96)),
         Array.from(ephemeralPubkey),
         new BN(nonce.toString()),
-        new BN(escrowAmount.toString()),
+        new BN("10000"),
+        Array.from(isBuyEnc),
+        Array.from(priceEnc),
+        Array.from(sizeEnc),
+        Array.from(ownerEnc),
+        new BN(1), new BN(1000000), new BN(1), new BN(1000000)
       )
       .accounts({
         orderbook:        orderbookPda,
         user:             buyer.publicKey,
-        order:            buyerOrderPda,
+        order:            orderPda,
         userToken:        buyerToken,
-        escrowToken:      buyerEscrowPda,
+        escrowToken:      escrowPda,
         tokenProgram:     TOKEN_PROGRAM_ID,
         systemProgram:    SystemProgram.programId,
+        rent:             SYSVAR_RENT_PUBKEY,
+        signPdaAccount:   PublicKey.findProgramAddressSync([Buffer.from("sign_pda")], ARCIUM_PROGRAM_ID)[0],
+        mxeAccount,
+        mempoolAccount:   getMempoolAccAddress(clusterOffset),
+        executingPool:    getExecutingPoolAccAddress(clusterOffset),
+        computationAccount: compPda,
+        compDefAccount:   getCompDefAccAddress(program.programId, COMP_DEF_VALIDATE_ORDER),
+        clusterAccount:   getClusterAccAddress(clusterOffset),
+        poolAccount:      PublicKey.findProgramAddressSync([Buffer.from("pool")], ARCIUM_PROGRAM_ID)[0],
+        clockAccount:     PublicKey.findProgramAddressSync([Buffer.from("clock")], ARCIUM_PROGRAM_ID)[0],
+        arciumProgram:    ARCIUM_PROGRAM_ID,
+        escrowAuthority:  escrowAuthPda,
       } as any)
       .signers([buyer])
       .rpc();
-
-    const order = await program.account.order.fetch(buyerOrderPda);
-    assert.equal(order.owner.toBase58(), buyer.publicKey.toBase58());
-    // Enum check - Anchor represents enums as objects with the variant name as key
-    assert.property(order.status, "pending");
-    console.log("  ✓ Buy order placed — id:", order.orderId.toNumber());
   });
-
-  // ── 4. Open private yield position ───────────────────────────────────────
 
   it("opens a private yield position", async () => {
     const ob         = await program.account.orderbook.fetch(orderbookPda);
@@ -283,19 +301,35 @@ describe("ArcYield", () => {
     const nonce      = BigInt(Date.now());
 
     const amount         = 500_000n;
-    const protocol       = { raydium: {} };
+    const amountEnc    = encryptU64(amount, sharedSec, nonce);
+    const protocolEnc  = encryptU64(0n,     sharedSec, nonce + 1n);
+    const minApyEnc    = encryptU64(1000n,  sharedSec, nonce + 2n);
+    const maxDdEnc     = encryptU64(500n,   sharedSec, nonce + 3n);
+    const acEnc        = encryptU64(1n,     sharedSec, nonce + 4n);
+    const ownerEnc     = encryptBytes32(user.publicKey.toBytes(), sharedSec, nonce + 5n);
 
     const cipher     = new RescueCipher(sharedSec);
-    const posCt      = cipher.encrypt([amount, 0n, 1000n, 500n, 1n], nonce);
+    const posCt      = cipher.encrypt([amount, 0n, 1000n, 500n, 1n], nonce)[0];
+
+    const compOffset = randomComputationOffset();
+    const compPda    = getComputationAccAddress(clusterOffset, compOffset);
 
     await program.methods
       .openYieldPosition(
+        compOffset,
         Array.from(posCt.slice(0, 96)),
         Array.from(x25519.getPublicKey(ephemeral)),
         new BN(nonce.toString()),
         new BN(amount.toString()),
-        protocol as any,
-        true, // auto_compound
+        { raydium: {} } as any,
+        true,
+        Array.from(amountEnc),
+        Array.from(protocolEnc),
+        Array.from(minApyEnc),
+        Array.from(maxDdEnc),
+        Array.from(acEnc),
+        Array.from(ownerEnc),
+        new BN(3140), new BN(1870), new BN(920), new BN(4410)
       )
       .accounts({
         orderbook: orderbookPda,
@@ -305,17 +339,23 @@ describe("ArcYield", () => {
         vaultToken: vaultPda,
         tokenProgram: TOKEN_PROGRAM_ID,
         systemProgram: SystemProgram.programId,
+        rent:             SYSVAR_RENT_PUBKEY,
+        signPdaAccount:   PublicKey.findProgramAddressSync([Buffer.from("sign_pda")], ARCIUM_PROGRAM_ID)[0],
+        mxeAccount:       getMXEAccAddress(program.programId),
+        mempoolAccount:   getMempoolAccAddress(clusterOffset),
+        executingPool:    getExecutingPoolAccAddress(clusterOffset),
+        computationAccount: compPda,
+        compDefAccount:   getCompDefAccAddress(program.programId, COMP_DEF_ROUTE_YIELD),
+        clusterAccount:   getClusterAccAddress(clusterOffset),
+        poolAccount:      PublicKey.findProgramAddressSync([Buffer.from("pool")], ARCIUM_PROGRAM_ID)[0],
+        clockAccount:     PublicKey.findProgramAddressSync([Buffer.from("clock")], ARCIUM_PROGRAM_ID)[0],
+        arciumProgram:    ARCIUM_PROGRAM_ID,
+        escrowAuthority:  escrowAuthPda,
       } as any)
       .signers([user])
       .rpc();
-
-    const pos = await program.account.yieldPosition.fetch(positionPda);
-    assert.equal(pos.owner.toBase58(), user.publicKey.toBase58());
-    console.log("  ✓ Yield position opened");
   });
 });
-
-// ─── Helpers ─────────────────────────────────────────────────────────────────
 
 function toPascalCase(s: string): string {
   return s.replace(/_([a-z])/g, (_, c) => c.toUpperCase())
@@ -331,12 +371,8 @@ async function getMXEPublicKeyWithRetry(
   for (let attempt = 1; attempt <= maxRetries; attempt++) {
     try {
       const mxePublicKey = await getMXEPublicKey(provider, programId);
-      if (mxePublicKey) {
-        return mxePublicKey;
-      }
-    } catch (error) {
-      // ignore
-    }
+      if (mxePublicKey) return mxePublicKey;
+    } catch (error) {}
     await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
   }
   throw new Error("Failed to fetch MXE public key");

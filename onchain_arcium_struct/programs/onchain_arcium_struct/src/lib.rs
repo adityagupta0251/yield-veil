@@ -70,12 +70,22 @@ pub mod arcyield {
         init_comp_def(ctx.accounts, None, None)
     }
 
+    #[queue_computation_accounts("validate_order", user)]
     pub fn place_order(
         ctx:              Context<PlaceOrder>,
+        computation_offset: u64,
         order_ciphertext: [u8; 96],
         encryption_pubkey: [u8; 32],
         nonce:            u128,
         escrow_amount:    u64,
+        is_buy_enc:       [u8; 32],
+        price_enc:        [u8; 32],
+        size_enc:         [u8; 32],
+        owner_enc:        [u8; 32],
+        min_price:        u64,
+        max_price:        u64,
+        min_size:         u64,
+        max_size:         u64,
     ) -> Result<()> {
         require!(escrow_amount > 0, ErrorCode::InsufficientEscrow);
 
@@ -100,12 +110,43 @@ pub mod arcyield {
         order.encryption_pubkey = encryption_pubkey;
         order.nonce            = nonce;
         order.escrow_amount    = escrow_amount;
-        order.status           = OrderStatus::Pending;
+        order.status           = OrderStatus::Processing; // Set to processing until validated
         order.order_ciphertext = order_ciphertext;
         order.placed_at        = now;
         order.updated_at       = now;
 
         ob.order_count = ob.order_count.checked_add(1).ok_or(ErrorCode::MathOverflow)?;
+
+        let args = ArgBuilder::new()
+            .x25519_pubkey(owner_enc)
+            .plaintext_u128(nonce)
+            .encrypted_bool(is_buy_enc)
+            .encrypted_u64(price_enc)
+            .encrypted_u64(size_enc)
+            .plaintext_u64(min_price)
+            .plaintext_u64(max_price)
+            .plaintext_u64(min_size)
+            .plaintext_u64(max_size)
+            .build();
+
+        ctx.accounts.sign_pda_account.bump = ctx.bumps.sign_pda_account;
+
+        queue_computation(
+            ctx.accounts,
+            computation_offset,
+            args,
+            vec![ValidateOrderCallback::callback_ix(
+                computation_offset,
+                &ctx.accounts.mxe_account,
+                &[
+                    CallbackAccount { pubkey: order.key(), is_writable: true },
+                    CallbackAccount { pubkey: ctx.accounts.user_token.key(), is_writable: true },
+                    CallbackAccount { pubkey: ctx.accounts.escrow_token.key(), is_writable: true },
+                ],
+            )?],
+            1,
+            0,
+        )?;
 
         emit!(OrderPlaced {
             order_id:      order.order_id,
@@ -117,11 +158,63 @@ pub mod arcyield {
         Ok(())
     }
 
+    #[arcium_callback(encrypted_ix = "validate_order")]
+    pub fn validate_order_callback(
+        ctx: Context<ValidateOrderCallback>,
+        output: SignedComputationOutputs<bool>,
+    ) -> Result<()> {
+        let is_valid = match output.verify_output(
+            &ctx.accounts.cluster_account,
+            &ctx.accounts.computation_account,
+        ) {
+            Ok(res) => res,
+            Err(_) => false,
+        };
+
+        let order = &mut ctx.accounts.order;
+        if is_valid {
+            order.status = OrderStatus::Pending;
+        } else {
+            order.status = OrderStatus::Cancelled;
+            // Refund escrow
+            let seeds: &[&[u8]] = &[
+                b"escrow_auth",
+                ctx.accounts.orderbook.key().as_ref(),
+                &[ctx.accounts.orderbook.escrow_authority_bump],
+            ];
+            let signer = &[&seeds[..]];
+
+            token::transfer(
+                CpiContext::new_with_signer(
+                    ctx.accounts.token_program.to_account_info(),
+                    Transfer {
+                        from:      ctx.accounts.escrow_token.to_account_info(),
+                        to:        ctx.accounts.user_token.to_account_info(),
+                        authority: ctx.accounts.escrow_authority.to_account_info(),
+                    },
+                    signer,
+                ),
+                order.escrow_amount,
+            )?;
+        }
+        order.updated_at = Clock::get()?.unix_timestamp;
+        Ok(())
+    }
+
+    #[queue_computation_accounts("match_orders", payer)]
     pub fn match_order_pair(
         ctx: Context<MatchOrderPair>,
         computation_offset: u64,
-        order1_enc: OrderEncryptedData,
-        order2_enc: OrderEncryptedData,
+        o1_is_buy: [u8; 32],
+        o1_price:  [u8; 32],
+        o1_size:   [u8; 32],
+        o1_owner:  [u8; 32],
+        o1_ts:     [u8; 32],
+        o2_is_buy: [u8; 32],
+        o2_price:  [u8; 32],
+        o2_size:   [u8; 32],
+        o2_owner:  [u8; 32],
+        o2_ts:     [u8; 32],
     ) -> Result<()> {
         require!(
             ctx.accounts.order1.status == OrderStatus::Pending,
@@ -133,16 +226,16 @@ pub mod arcyield {
         );
 
         let args = ArgBuilder::new()
-            .x25519_pubkey(order1_enc.owner_enc)
-            .plaintext_u128(order1_enc.nonce)
-            .encrypted_bool(order1_enc.is_buy_enc)
-            .encrypted_u64(order1_enc.price_enc)
-            .encrypted_u64(order1_enc.size_enc)
-            .x25519_pubkey(order2_enc.owner_enc)
-            .plaintext_u128(order2_enc.nonce)
-            .encrypted_bool(order2_enc.is_buy_enc)
-            .encrypted_u64(order2_enc.price_enc)
-            .encrypted_u64(order2_enc.size_enc)
+            .encrypted_bool(o1_is_buy)
+            .encrypted_u64(o1_price)
+            .encrypted_u64(o1_size)
+            .x25519_pubkey(o1_owner)
+            .encrypted_u64(o1_ts)
+            .encrypted_bool(o2_is_buy)
+            .encrypted_u64(o2_price)
+            .encrypted_u64(o2_size)
+            .x25519_pubkey(o2_owner)
+            .encrypted_u64(o2_ts)
             .build();
 
         ctx.accounts.sign_pda_account.bump = ctx.bumps.sign_pda_account;
@@ -381,14 +474,26 @@ pub mod arcyield {
         Ok(())
     }
 
+    #[queue_computation_accounts("route_yield", user)]
     pub fn open_yield_position(
         ctx:                 Context<OpenYieldPosition>,
+        computation_offset:  u64,
         position_ciphertext: [u8; 96],
         encryption_pubkey:   [u8; 32],
         nonce:               u128,
         escrow_amount:       u64,
         protocol:            Protocol,
         auto_compound:       bool,
+        amount_enc:          [u8; 32],
+        protocol_enc:        [u8; 32],
+        min_apy_enc:         [u8; 32],
+        max_dd_enc:          [u8; 32],
+        ac_enc:              [u8; 32],
+        owner_enc:           [u8; 32],
+        raydium_apy:         u64,
+        drift_apy:           u64,
+        solend_apy:          u64,
+        darkpool_apy:        u64,
     ) -> Result<()> {
         require!(escrow_amount > 0, ErrorCode::InsufficientEscrow);
 
@@ -423,6 +528,36 @@ pub mod arcyield {
 
         ob.order_count = ob.order_count.checked_add(1).ok_or(ErrorCode::MathOverflow)?;
 
+        let args = ArgBuilder::new()
+            .encrypted_u64(amount_enc)
+            .encrypted_u64(protocol_enc)
+            .encrypted_u64(min_apy_enc)
+            .encrypted_u64(max_dd_enc)
+            .encrypted_u64(ac_enc)
+            .x25519_pubkey(owner_enc)
+            .plaintext_u64(raydium_apy)
+            .plaintext_u64(drift_apy)
+            .plaintext_u64(solend_apy)
+            .plaintext_u64(darkpool_apy)
+            .build();
+
+        ctx.accounts.sign_pda_account.bump = ctx.bumps.sign_pda_account;
+
+        queue_computation(
+            ctx.accounts,
+            computation_offset,
+            args,
+            vec![RouteYieldCallback::callback_ix(
+                computation_offset,
+                &ctx.accounts.mxe_account,
+                &[
+                    CallbackAccount { pubkey: pos.key(), is_writable: true },
+                ],
+            )?],
+            1,
+            0,
+        )?;
+
         emit!(YieldPositionOpened {
             position_id:    pos.position_id,
             owner:          pos.owner,
@@ -431,6 +566,33 @@ pub mod arcyield {
             auto_compound,
         });
 
+        Ok(())
+    }
+
+    #[arcium_callback(encrypted_ix = "route_yield")]
+    pub fn route_yield_callback(
+        ctx: Context<RouteYieldCallback>,
+        output: SignedComputationOutputs<RouteYieldOutput>,
+    ) -> Result<()> {
+        let result = match output.verify_output(
+            &ctx.accounts.cluster_account,
+            &ctx.accounts.computation_account,
+        ) {
+            Ok(res) => res,
+            Err(_) => return Ok(()),
+        };
+
+        if result.success {
+            let pos = &mut ctx.accounts.position;
+            pos.protocol = match result.target_protocol {
+                0 => Protocol::Raydium,
+                1 => Protocol::Drift,
+                2 => Protocol::Solend,
+                3 => Protocol::DarkPool,
+                _ => Protocol::Raydium,
+            };
+            pos.updated_at = Clock::get()?.unix_timestamp;
+        }
         Ok(())
     }
 
@@ -494,7 +656,7 @@ pub struct InitOrderbook<'info> {
 }
 
 #[derive(Accounts)]
-#[instruction(order_ciphertext: [u8; 96], encryption_pubkey: [u8; 32], nonce: u128, escrow_amount: u64)]
+#[instruction(computation_offset: u64)]
 pub struct PlaceOrder<'info> {
     #[account(mut, seeds = [b"orderbook", orderbook.admin.as_ref()], bump)]
     pub orderbook: Account<'info, Orderbook>,
@@ -517,8 +679,66 @@ pub struct PlaceOrder<'info> {
         bump
     )]
     pub escrow_token: Account<'info, TokenAccount>,
+    /// CHECK: escrow PDA
+    #[account(seeds = [b"escrow_auth", orderbook.key().as_ref()], bump = orderbook.escrow_authority_bump)]
+    pub escrow_authority: UncheckedAccount<'info>,
     pub token_program:  Program<'info, Token>,
     pub system_program: Program<'info, System>,
+    pub rent:           Sysvar<'info, Rent>,
+
+    // Arcium accounts
+    #[account(
+        init_if_needed,
+        space = 8 + 1,
+        payer = user,
+        seeds = [&SIGN_PDA_SEED],
+        bump,
+        address = derive_sign_pda!(),
+    )]
+    pub sign_pda_account: Account<'info, ArciumSignerAccount>,
+    #[account(address = derive_mxe_pda!())]
+    pub mxe_account: Account<'info, MXEAccount>,
+    #[account(mut, address = derive_mempool_pda!(mxe_account, ErrorCode::ClusterNotSet))]
+    pub mempool_account: UncheckedAccount<'info>,
+    #[account(mut, address = derive_execpool_pda!(mxe_account, ErrorCode::ClusterNotSet))]
+    pub executing_pool: UncheckedAccount<'info>,
+    #[account(mut, address = derive_comp_pda!(computation_offset, mxe_account, ErrorCode::ClusterNotSet))]
+    pub computation_account: UncheckedAccount<'info>,
+    #[account(address = derive_comp_def_pda!(COMP_DEF_OFFSET_VALIDATE))]
+    pub comp_def_account: Account<'info, ComputationDefinitionAccount>,
+    #[account(address = derive_cluster_pda!(mxe_account, ErrorCode::ClusterNotSet))]
+    pub cluster_account: Account<'info, Cluster>,
+    #[account(mut, address = derive_pool_pda!())]
+    pub pool_account: UncheckedAccount<'info>,
+    #[account(address = derive_clock_pda!())]
+    pub clock_account: UncheckedAccount<'info>,
+    pub arcium_program: Program<'info, Arcium>,
+}
+
+#[callback_accounts("validate_order")]
+#[derive(Accounts)]
+pub struct ValidateOrderCallback<'info> {
+    pub arcium_program: Program<'info, Arcium>,
+    #[account(address = derive_comp_def_pda!(COMP_DEF_OFFSET_VALIDATE))]
+    pub comp_def_account: Account<'info, ComputationDefinitionAccount>,
+    #[account(address = derive_mxe_pda!())]
+    pub mxe_account: Account<'info, MXEAccount>,
+    pub computation_account: UncheckedAccount<'info>,
+    #[account(address = derive_cluster_pda!(mxe_account, ErrorCode::ClusterNotSet))]
+    pub cluster_account: Account<'info, Cluster>,
+    #[account(address = ::anchor_lang::solana_program::sysvar::instructions::ID)]
+    pub instructions_sysvar: AccountInfo<'info>,
+    #[account(mut)]
+    pub orderbook: Account<'info, Orderbook>,
+    #[account(mut)]
+    pub order: Account<'info, Order>,
+    #[account(mut)]
+    pub user_token: Account<'info, TokenAccount>,
+    #[account(mut)]
+    pub escrow_token: Account<'info, TokenAccount>,
+    #[account(seeds = [b"escrow_auth", orderbook.key().as_ref()], bump = orderbook.escrow_authority_bump)]
+    pub escrow_authority: UncheckedAccount<'info>,
+    pub token_program: Program<'info, Token>,
 }
 
 #[init_computation_definition_accounts("match_orders", payer)]
@@ -732,6 +952,7 @@ pub struct CancelOrder<'info> {
 }
 
 #[derive(Accounts)]
+#[instruction(computation_offset: u64)]
 pub struct OpenYieldPosition<'info> {
     #[account(mut, seeds = [b"orderbook", orderbook.admin.as_ref()], bump)]
     pub orderbook: Account<'info, Orderbook>,
@@ -754,8 +975,57 @@ pub struct OpenYieldPosition<'info> {
         bump
     )]
     pub vault_token: Account<'info, TokenAccount>,
+    /// CHECK: escrow PDA
+    #[account(seeds = [b"escrow_auth", orderbook.key().as_ref()], bump = orderbook.escrow_authority_bump)]
+    pub escrow_authority: UncheckedAccount<'info>,
     pub token_program:  Program<'info, Token>,
     pub system_program: Program<'info, System>,
+    pub rent:           Sysvar<'info, Rent>,
+
+    // Arcium accounts
+    #[account(
+        init_if_needed,
+        space = 8 + 1,
+        payer = user,
+        seeds = [&SIGN_PDA_SEED],
+        bump,
+        address = derive_sign_pda!(),
+    )]
+    pub sign_pda_account: Account<'info, ArciumSignerAccount>,
+    #[account(address = derive_mxe_pda!())]
+    pub mxe_account: Account<'info, MXEAccount>,
+    #[account(mut, address = derive_mempool_pda!(mxe_account, ErrorCode::ClusterNotSet))]
+    pub mempool_account: UncheckedAccount<'info>,
+    #[account(mut, address = derive_execpool_pda!(mxe_account, ErrorCode::ClusterNotSet))]
+    pub executing_pool: UncheckedAccount<'info>,
+    #[account(mut, address = derive_comp_pda!(computation_offset, mxe_account, ErrorCode::ClusterNotSet))]
+    pub computation_account: UncheckedAccount<'info>,
+    #[account(address = derive_comp_def_pda!(COMP_DEF_OFFSET_ROUTE))]
+    pub comp_def_account: Account<'info, ComputationDefinitionAccount>,
+    #[account(address = derive_cluster_pda!(mxe_account, ErrorCode::ClusterNotSet))]
+    pub cluster_account: Account<'info, Cluster>,
+    #[account(mut, address = derive_pool_pda!())]
+    pub pool_account: UncheckedAccount<'info>,
+    #[account(address = derive_clock_pda!())]
+    pub clock_account: UncheckedAccount<'info>,
+    pub arcium_program: Program<'info, Arcium>,
+}
+
+#[callback_accounts("route_yield")]
+#[derive(Accounts)]
+pub struct RouteYieldCallback<'info> {
+    pub arcium_program: Program<'info, Arcium>,
+    #[account(address = derive_comp_def_pda!(COMP_DEF_OFFSET_ROUTE))]
+    pub comp_def_account: Account<'info, ComputationDefinitionAccount>,
+    #[account(address = derive_mxe_pda!())]
+    pub mxe_account: Account<'info, MXEAccount>,
+    pub computation_account: UncheckedAccount<'info>,
+    #[account(address = derive_cluster_pda!(mxe_account, ErrorCode::ClusterNotSet))]
+    pub cluster_account: Account<'info, Cluster>,
+    #[account(address = ::anchor_lang::solana_program::sysvar::instructions::ID)]
+    pub instructions_sysvar: AccountInfo<'info>,
+    #[account(mut)]
+    pub position: Account<'info, YieldPosition>,
 }
 
 #[derive(Accounts)]
